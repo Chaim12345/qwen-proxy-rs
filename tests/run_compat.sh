@@ -95,19 +95,19 @@ if [[ "${SUITE_STATUS[0]:-}" == "FAIL" ]]; then
 fi
 
 # Rust unit tests (no proxy traffic for most)
-run_suite "cargo test (unit)" bash -c "cd '$PROXY_RS' && cargo test --quiet 2>&1"
+run_suite "cargo test (unit)" bash -c "cd '$PROXY_RS' && cargo test --quiet"
 
 # Rust HTTP contract integration tests
-run_suite "openai_compat (ignored)" bash -c "cd '$PROXY_RS' && cargo test --test openai_compat -- --ignored --nocapture 2>&1"
+run_suite "openai_compat (ignored)" bash -c "cd '$PROXY_RS' && cargo test --test openai_compat -- --ignored --test-threads=1 --nocapture"
 
 # Node/Bun SDK suites (deps in qtalt/)
-run_suite "openai_sdk_compat" bash -c "cd '$QTALT' && bun run '$PROXY_RS/tests/openai_sdk_compat_test.ts' 2>&1"
+run_suite "openai_sdk_compat" bash -c "cd '$QTALT' && bun run '$PROXY_RS/tests/openai_sdk_compat_test.ts'"
 
-run_suite "ai_sdk" bash -c "cd '$QTALT' && node '$PROXY_RS/tests/ai_sdk_test.mjs' 2>&1"
+run_suite "ai_sdk" bash -c "cd '$QTALT' && node '$PROXY_RS/tests/ai_sdk_test.mjs'"
 
-run_suite "agents_sdk" bash -c "cd '$QTALT' && bun run '$PROXY_RS/tests/agents_sdk_test.ts' 2>&1"
+run_suite "agents_sdk" bash -c "cd '$QTALT' && bun run '$PROXY_RS/tests/agents_sdk_test.ts'"
 
-run_suite "toolcall_stress" bash -c "cd '$QTALT' && node '$PROXY_RS/tests/toolcall_stress_test.mjs' 2>&1"
+run_suite "toolcall_stress" bash -c "cd '$QTALT' && node '$PROXY_RS/tests/toolcall_stress_test.mjs'"
 
 if [[ "$SKIP_PERF" -eq 0 ]]; then
   run_suite "live_streaming" bash -c "cd '$QTALT' && bun run '$PROXY_RS/tests/live_agents_streaming_test.ts' 2>&1"
@@ -116,9 +116,9 @@ else
   echo -e "${YELLOW}⊘ Skipping live_streaming (--skip-perf)${NC}"
 fi
 
-run_suite "pi_opencode_compat" bash -c "cd '$QTALT' && bun run '$PROXY_RS/tests/pi_opencode_compat_test.ts' 2>&1"
+run_suite "pi_opencode_compat" bash -c "cd '$QTALT' && bun run '$PROXY_RS/tests/pi_opencode_compat_test.ts'"
 
-run_suite "contract_checklist" bash -c "cd '$QTALT' && node '$PROXY_RS/tests/contract_checklist_test.mjs' 2>&1"
+run_suite "contract_checklist" bash -c "cd '$QTALT' && node '$PROXY_RS/tests/contract_checklist_test.mjs'"
 
 # Summary table
 echo ""

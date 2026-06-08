@@ -3,3 +3,5 @@
 agents_test_output.txt
 cargo_test.log
 .planning/
+
+qwen-proxy-debug.ndjson

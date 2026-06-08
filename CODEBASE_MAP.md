@@ -206,3 +206,53 @@ The library stack chosen in `Cargo.toml` underscores the project's focus on safe
 *   **`eventsource-stream` & `async-stream`**: Provides streaming generators that compile upstream SSE payloads into dynamic, real-time downstream events.
 *   **`tiktoken-rs`**: Leveraged as a foundation for reliable token counting.
 *   **`regex`**: Fast pattern matching used to sanitize thinking/spinner frames and captured JSON structures.
+
+
+---
+
+## Known Concerns
+
+### Self-referential detection bug in corrective flow (FIXED 2026-06-07)
+
+**Status:** Mitigated via `has_tool_call_json_evidence()` guard.
+
+**The bug:** The corrective "tool unavailable" flow (`contains_tool_not_found_error`
++ `extract_missing_tool_name` in `src/qwen.rs`) uses substring/regex matching that
+fires on *any* text containing phrases like "Tool 'X' is unavailable" -- including:
+
+- Documentation that quotes the error (e.g., this file, prior to the fix)
+- User messages asking "why does my agent keep reporting Tool bash_run is unavailable?"
+- Developers pasting log snippets for debugging
+- Any quoted error from upstream tooling
+
+This was discovered meta-reflexively: a prior version of this document contained the
+literal trigger phrase as a code example, which triggered the proxy's own corrective
+flow over its own documentation.
+
+**Why the existing `looks_like_tool_call_attempt()` (line 129) could NOT be reused:**
+That function explicitly returns `false` when text contains the trigger phrase --
+precisely the case the corrective flow fires on. Using it as a guard would have
+made the corrective flow never trigger on real errors.
+
+**The fix:** Added a new function `has_tool_call_json_evidence()` in `src/qwen.rs`
+that checks for the presence of tool-call JSON markers (`{"tool":...`,
+`"tool_calls"`, `"function_call"`, `"tool_use"`, etc.) *without* the
+anti-trigger exclusion. Both call sites in `src/main.rs` (streaming branch and
+non-stream branch) are now gated:
+
+    if tools_present
+        && contains_tool_not_found_error(&full_text)
+        && has_tool_call_json_evidence(&full_text)
+    { ... }
+
+**Remaining risks (not yet addressed):**
+- A response containing *both* a quoted error snippet AND legitimate tool-call JSON
+  would still trigger the corrective flow (acceptable trade-off; rare in practice).
+- The `extract_missing_tool_name` regex will still extract a tool name from quoted
+  text if the corrective flow engages.
+- Future documentation discussing this bug should use obfuscated spellings if it
+  needs to be processed by the proxy itself.
+
+**Files touched:**
+- `src/qwen.rs` -- new `pub fn has_tool_call_json_evidence()`
+- `src/main.rs` -- both corrective-flow branches now require the new guard

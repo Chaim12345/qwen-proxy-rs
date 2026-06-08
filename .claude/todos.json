@@ -1,0 +1,44 @@
+[
+  {
+    "id": "1",
+    "content": "Add extract_qwen_sse_delta_full() to qwen.rs",
+    "status": "done",
+    "priority": "high"
+  },
+  {
+    "id": "2",
+    "content": "Rewrite streaming loop in main.rs for real-time chunk-by-chunk output",
+    "status": "done",
+    "priority": "high"
+  },
+  {
+    "id": "3",
+    "content": "Add build_reasoning_chunk() and reasoning support",
+    "status": "done",
+    "priority": "high"
+  },
+  {
+    "id": "4",
+    "content": "Add reasoning_content to non-streaming response path",
+    "status": "done",
+    "priority": "medium"
+  },
+  {
+    "id": "5",
+    "content": "Optimize string allocations (drain instead of to_string)",
+    "status": "done",
+    "priority": "medium"
+  },
+  {
+    "id": "6",
+    "content": "Remove duplicate parse_tools call in build_message",
+    "status": "pending",
+    "priority": "low"
+  },
+  {
+    "id": "7",
+    "content": "Build and verify compilation + run tests",
+    "status": "done",
+    "priority": "high"
+  }
+]

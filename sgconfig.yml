@@ -1,0 +1,7 @@
+# ast-grep config for qwen-proxy-rs
+# Run: ast-grep scan    or    ast-grep run -p 'pattern' -l rust src/
+ruleDirs: []
+ruleFiles: []
+
+languageGlobs:
+  rust: ["*.rs"]

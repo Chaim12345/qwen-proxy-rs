@@ -2,16 +2,19 @@
 //!
 //! ## Running tests
 //! - Unit tests (no server needed): `cargo test`
-//! - Integration tests (needs running server): `cargo test -- --ignored`
+//! - Integration tests (needs running server): `scripts/run_openai_compat.sh`
+//!   or `cargo test --test openai_compat -- --ignored --test-threads=1`
 //! - Set PROXY_URL env var if server is not on localhost:8765
+//!
+//! Integration tests auto-set a per-test `user` field when omitted so parallel runs
+//! do not share one Qwen chat (many tests use `"Hi"` and would otherwise collide).
 
 use serde_json::{json, Value};
 
 // ─── Helper functions ─────────────────────────────────
 
 fn base_url() -> String {
-    let url =
-        std::env::var("PROXY_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".to_string());
+    let url = std::env::var("PROXY_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".to_string());
     url.trim_end_matches('/')
         .trim_end_matches("/v1")
         .to_string()
@@ -19,6 +22,35 @@ fn base_url() -> String {
 
 fn client() -> reqwest::Client {
     reqwest::Client::new()
+}
+
+/// Per-test OpenAI `user` id so parallel integration tests get separate Qwen chats.
+fn isolated_request_body(mut body: Value) -> Value {
+    if let Some(obj) = body.as_object_mut() {
+        let has_user = obj
+            .get("user")
+            .and_then(|u| u.as_str())
+            .filter(|s| !s.is_empty())
+            .is_some();
+        if !has_user {
+            let thread_name = std::thread::current();
+            let name = thread_name.name().unwrap_or("openai_compat");
+            obj.insert(
+                "user".to_string(),
+                Value::String(format!("openai-compat:{name}")),
+            );
+        }
+    }
+    body
+}
+
+async fn post_chat(body: Value) -> reqwest::Response {
+    client()
+        .post(format!("{}/v1/chat/completions", base_url()))
+        .json(&isolated_request_body(body))
+        .send()
+        .await
+        .expect("Failed to connect")
 }
 
 fn assert_openai_error(resp: &Value) {
@@ -267,15 +299,11 @@ async fn test_models_get_not_found() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_basic() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Say 'hello' in one word."}]
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Say 'hello' in one word."}]
+    }))
+    .await;
 
     assert!(
         resp.status().is_success(),
@@ -289,18 +317,14 @@ async fn test_chat_completions_basic() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_system_message() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [
-                {"role": "system", "content": "You only respond in French."},
-                {"role": "user", "content": "Say hello"}
-            ]
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [
+            {"role": "system", "content": "You only respond in French."},
+            {"role": "user", "content": "Say hello"}
+        ]
+    }))
+    .await;
 
     assert!(resp.status().is_success());
     let body: Value = resp.json().await.expect("Failed to parse JSON");
@@ -310,19 +334,15 @@ async fn test_chat_completions_system_message() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_multi_turn() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [
-                {"role": "user", "content": "My name is Alice."},
-                {"role": "assistant", "content": "Nice to meet you, Alice!"},
-                {"role": "user", "content": "What is my name?"}
-            ]
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [
+            {"role": "user", "content": "My name is Alice."},
+            {"role": "assistant", "content": "Nice to meet you, Alice!"},
+            {"role": "user", "content": "What is my name?"}
+        ]
+    }))
+    .await;
 
     assert!(resp.status().is_success());
     let body: Value = resp.json().await.expect("Failed to parse JSON");
@@ -332,16 +352,12 @@ async fn test_chat_completions_multi_turn() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_temperature() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "temperature": 0.7
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "temperature": 0.7
+    }))
+    .await;
     assert!(
         resp.status().is_success(),
         "temperature param should be accepted"
@@ -351,16 +367,12 @@ async fn test_chat_completions_temperature() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_max_tokens() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "max_tokens": 50
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 50
+    }))
+    .await;
     assert!(
         resp.status().is_success(),
         "max_tokens param should be accepted"
@@ -370,48 +382,36 @@ async fn test_chat_completions_max_tokens() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_top_p() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "top_p": 0.9
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "top_p": 0.9
+    }))
+    .await;
     assert!(resp.status().is_success(), "top_p param should be accepted");
 }
 
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_stop() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Count to 5"}],
-            "stop": ["3"]
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Count to 5"}],
+        "stop": ["3"]
+    }))
+    .await;
     assert!(resp.status().is_success(), "stop param should be accepted");
 }
 
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_presence_penalty() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "presence_penalty": 0.5
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "presence_penalty": 0.5
+    }))
+    .await;
     assert!(
         resp.status().is_success(),
         "presence_penalty should be accepted"
@@ -421,16 +421,12 @@ async fn test_chat_completions_presence_penalty() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_frequency_penalty() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "frequency_penalty": 0.5
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "frequency_penalty": 0.5
+    }))
+    .await;
     assert!(
         resp.status().is_success(),
         "frequency_penalty should be accepted"
@@ -440,74 +436,62 @@ async fn test_chat_completions_frequency_penalty() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_seed() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "seed": 42
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "seed": 42
+    }))
+    .await;
     assert!(resp.status().is_success(), "seed param should be accepted");
 }
 
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_user() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "user": "test-user-123"
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "user": "test-user-123"
+    }))
+    .await;
     assert!(resp.status().is_success(), "user param should be accepted");
 }
 
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_response_format() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Return JSON"}],
-            "response_format": {"type": "json_object"}
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Return JSON"}],
+        "response_format": {"type": "json_object"}
+    }))
+    .await;
+    let status = resp.status();
+    let body_preview = resp.text().await.unwrap_or_default();
     assert!(
-        resp.status().is_success(),
-        "response_format should be accepted"
+        status.is_success(),
+        "response_format should be accepted, got {}: {}",
+        status,
+        &body_preview[..body_preview.len().min(500)]
     );
 }
 
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_all_params() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "temperature": 0.5,
-            "max_tokens": 100,
-            "top_p": 0.9,
-            "presence_penalty": 0.1,
-            "frequency_penalty": 0.2,
-            "seed": 12345,
-            "user": "test",
-            "stop": ["\n"]
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "temperature": 0.5,
+        "max_tokens": 100,
+        "top_p": 0.9,
+        "presence_penalty": 0.1,
+        "frequency_penalty": 0.2,
+        "seed": 12345,
+        "user": "test",
+        "stop": ["\n"]
+    }))
+    .await;
 
     assert!(
         resp.status().is_success(),
@@ -520,29 +504,25 @@ async fn test_chat_completions_all_params() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_tools() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "What is the weather in Tokyo?"}],
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "description": "Get the current weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "location": {"type": "string", "description": "City name"}
-                        },
-                        "required": ["location"]
-                    }
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "What is the weather in Tokyo?"}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get the current weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string", "description": "City name"}
+                    },
+                    "required": ["location"]
                 }
-            }]
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+            }
+        }]
+    }))
+    .await;
 
     assert!(resp.status().is_success());
     let body: Value = resp.json().await.expect("Failed to parse JSON");
@@ -552,23 +532,19 @@ async fn test_chat_completions_tools() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_tool_result() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [
-                {"role": "user", "content": "What is the weather in Tokyo?"},
-                {"role": "assistant", "content": null, "tool_calls": [{
-                    "id": "call_abc123",
-                    "type": "function",
-                    "function": {"name": "get_weather", "arguments": "{\"location\": \"Tokyo\"}"}
-                }]},
-                {"role": "tool", "tool_call_id": "call_abc123", "content": "22°C, sunny"}
-            ]
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [
+            {"role": "user", "content": "What is the weather in Tokyo?"},
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_abc123",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"location\": \"Tokyo\"}"}
+            }]},
+            {"role": "tool", "tool_call_id": "call_abc123", "content": "22°C, sunny"}
+        ]
+    }))
+    .await;
 
     assert!(resp.status().is_success());
     let body: Value = resp.json().await.expect("Failed to parse JSON");
@@ -578,12 +554,7 @@ async fn test_chat_completions_tool_result() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_missing_messages() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({"model": "qwen3.6-plus"}))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({"model": "qwen3.6-plus"})).await;
 
     assert_eq!(resp.status().as_u16(), 400);
     let body: Value = resp.json().await.expect("Failed to parse JSON");
@@ -593,12 +564,7 @@ async fn test_chat_completions_missing_messages() {
 #[tokio::test]
 #[ignore]
 async fn test_chat_completions_empty_messages() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({"model": "qwen3.6-plus", "messages": []}))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({"model": "qwen3.6-plus", "messages": []})).await;
 
     assert_eq!(resp.status().as_u16(), 400);
     let body: Value = resp.json().await.expect("Failed to parse JSON");
@@ -624,15 +590,11 @@ async fn test_chat_completions_invalid_json() {
 #[tokio::test]
 #[ignore]
 async fn test_response_content_type() {
-    let resp = client()
-        .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
-            "model": "qwen3.6-plus",
-            "messages": [{"role": "user", "content": "Hi"}]
-        }))
-        .send()
-        .await
-        .expect("Failed to connect");
+    let resp = post_chat(json!({
+        "model": "qwen3.6-plus",
+        "messages": [{"role": "user", "content": "Hi"}]
+    }))
+    .await;
 
     let ct = resp
         .headers()
@@ -650,11 +612,11 @@ async fn test_response_content_type() {
 async fn test_cors_headers() {
     let resp = client()
         .post(format!("{}/v1/chat/completions", base_url()))
-        .json(&json!({
+        .header("Origin", "http://example.com")
+        .json(&isolated_request_body(json!({
             "model": "qwen3.6-plus",
             "messages": [{"role": "user", "content": "Hi"}]
-        }))
-        .header("Origin", "http://example.com")
+        })))
         .send()
         .await
         .expect("Failed to connect");

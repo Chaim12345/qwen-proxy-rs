@@ -39,21 +39,42 @@ impl AcquiredSession {
 
 pub struct SessionManager {
     sessions: DashMap<String, SessionEntry>,
+    /// Per-key locks to serialize check-then-act on the same client_key.
+    /// Without this, two concurrent acquire() calls can both see "no entry",
+    /// both create new chats, and one's entry gets silently overwritten.
+    key_locks: DashMap<String, Arc<Mutex<()>>>,
     http: reqwest::Client,
+    cleanup_counter: std::sync::atomic::AtomicU64,
 }
 
 impl SessionManager {
     pub fn new(http: reqwest::Client) -> Self {
         Self {
             sessions: DashMap::new(),
+            key_locks: DashMap::new(),
             http,
+            cleanup_counter: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// Get or create a Qwen chat for `client_key`, then wait until no other request is in-flight
     /// on that chat.
     pub async fn acquire(&self, client_key: &str, token: &str) -> Result<AcquiredSession> {
-        self.cleanup_expired();
+        // Rate-limit cleanup: only run every 100 requests to avoid O(n) on every call
+        let count = self
+            .cleanup_counter
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if count.is_multiple_of(100) {
+            self.cleanup_expired();
+        }
+
+        // Serialize check-then-act per client_key to prevent concurrent insert_new_entry races.
+        let key_lock = self
+            .key_locks
+            .entry(client_key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let _key_guard = key_lock.lock().await;
 
         if self.sessions.len() >= MAX_SESSIONS {
             self.evict_oldest();
@@ -92,8 +113,7 @@ impl SessionManager {
             created_at: Instant::now(),
             in_flight: Arc::new(Mutex::new(())),
         };
-        self.sessions
-            .insert(client_key.to_string(), entry.clone());
+        self.sessions.insert(client_key.to_string(), entry.clone());
         Ok(entry)
     }
 
@@ -143,5 +163,11 @@ impl SessionManager {
         {
             self.sessions.remove(&oldest_key);
         }
+    }
+
+    /// Drop cached Qwen chat for `client_key` so the next acquire creates a fresh chat_id.
+    #[allow(dead_code)]
+    pub fn invalidate(&self, client_key: &str) {
+        self.sessions.remove(client_key);
     }
 }

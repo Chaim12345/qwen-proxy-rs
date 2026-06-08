@@ -181,6 +181,21 @@ Qwen API (chat.qwen.ai)
 5. Final chunk includes `finish_reason: "stop"` or `finish_reason: "tool_calls"`
 6. `[DONE]` sentinel is sent to close the stream
 
+
+## Debug logging (raw events)
+
+Mirror of MCP-SuperAssistant-style tracing for the Qwen SSE bridge:
+
+```bash
+QWEN_PROXY_DEBUG=1 RUST_LOG=qwen_proxy=debug cargo run
+# optional log path (NDJSON, one event per line):
+QWEN_PROXY_DEBUG_LOG=/tmp/qwen-proxy.ndjson cargo run
+```
+
+Logged event kinds include `request.start`, `upstream.sse_line`, `upstream.sse_event`, `upstream.delta`, `parse.hold`, `parse.tool_buffer`, `parse.tool_detect`, `downstream.chunk`, and `stream.end` (with `completion_id` and `tool_call_count`).
+
+Set `QWEN_PROXY_DEBUG_FULL=1` to log full prompts/buffers (default truncates previews to 500 chars).
+
 ## Configuration
 
 | Environment Variable | Default | Description |
@@ -232,3 +247,20 @@ Qwen API (chat.qwen.ai)
 ## License
 
 MIT
+
+## Tool calling (research-aligned)
+
+- Model must emit **one line**: `{"tool":"<exact_name>","args":{...}}` using only names from the request `tools[]`.
+- Proxy **whitelists** tool names and optionally validates `args` against each tool's JSON Schema (`parameters`).
+- Set `QWEN_PROXY_VALIDATE_ARGS=0` to disable schema validation (name whitelist still applies).
+
+### Debug NDJSON
+
+| Env | Effect |
+|-----|--------|
+| `QWEN_PROXY_DEBUG=1` | Enable NDJSON trace |
+| `QWEN_PROXY_DEBUG_LOG=/path/file.ndjson` | Log path (default stderr) |
+| `QWEN_PROXY_DEBUG_FULL=1` | Log full buffers (default 500-char preview) |
+
+Events include `request.start`, `upstream.sse_line`, `parse.hold`, `parse.tool_detect`, `downstream.chunk`, `stream.end`.
+

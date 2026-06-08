@@ -19,7 +19,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use reqwest::header::{HeaderMap, HeaderValue};
 use tower_http::cors::{Any, CorsLayer};
@@ -40,7 +40,8 @@ fn qwen_default_headers() -> HeaderMap {
 
 fn qwen_http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(120))
         .default_headers(qwen_default_headers())
         .build()
         .context("Failed to build HTTP client")
@@ -127,7 +128,10 @@ fn bad_request(message: impl Into<String>) -> (StatusCode, Json<serde_json::Valu
 const MODELS_JSON: &str = r#"{"object":"list","data":[
 {"id":"qwen3.7-max","object":"model","created":1700000000,"owned_by":"qwen","permission":[],"root":"qwen3.7-max","parent":null},
 {"id":"qwen3.6-plus","object":"model","created":1700000000,"owned_by":"qwen","permission":[],"root":"qwen3.6-plus","parent":null},
-{"id":"qwen3.6-max-preview","object":"model","created":1700000000,"owned_by":"qwen","permission":[],"root":"qwen3.6-max-preview","parent":null}
+{"id":"qwen3.6-max-preview","object":"model","created":1700000000,"owned_by":"qwen","permission":[],"root":"qwen3.6-max-preview","parent":null},
+{"id":"gpt-4","object":"model","created":1700000000,"owned_by":"qwen","permission":[],"root":"gpt-4","parent":null},
+{"id":"gpt-4o","object":"model","created":1700000000,"owned_by":"qwen","permission":[],"root":"gpt-4o","parent":null},
+{"id":"gpt-3.5-turbo","object":"model","created":1700000000,"owned_by":"qwen","permission":[],"root":"gpt-3.5-turbo","parent":null}
 ]}"#;
 
 async fn models_handler() -> Json<serde_json::Value> {
@@ -172,20 +176,40 @@ async fn embeddings_handler(
     let v: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| bad_request(format!("Invalid JSON: {}", e)))?;
 
-    let input = v.get("input").and_then(|i| i.as_str()).unwrap_or("");
+    // Handle both string and array-of-strings input (both valid per OpenAI API).
+    let (input_texts, total_input_len): (Vec<String>, usize) =
+        if let Some(arr) = v.get("input").and_then(|i| i.as_array()) {
+            let texts: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect();
+            let total_len = texts.iter().map(|s| s.len()).sum();
+            (texts, total_len)
+        } else {
+            let text = v.get("input").and_then(|i| i.as_str()).unwrap_or("");
+            (vec![text.to_string()], text.len())
+        };
     let dims = v.get("dimensions").and_then(|d| d.as_u64()).unwrap_or(1536) as usize;
     let embedding: Vec<f64> = vec![0.0; dims];
-    let tokens = std::cmp::max(1, input.len() / 4);
+    let tokens = std::cmp::max(1, total_input_len / 4);
 
     let model = request_model(&v);
 
+    let data_entries: Vec<serde_json::Value> = input_texts
+        .iter()
+        .enumerate()
+        .map(|(idx, _)| {
+            serde_json::json!({
+                "object": "embedding",
+                "embedding": embedding,
+                "index": idx
+            })
+        })
+        .collect();
+
     Ok(Json(serde_json::json!({
         "object": "list",
-        "data": [{
-            "object": "embedding",
-            "embedding": embedding,
-            "index": 0
-        }],
+        "data": data_entries,
         "model": model,
         "usage": {
             "prompt_tokens": tokens,
@@ -227,6 +251,31 @@ fn build_stream_chunk(
     .to_string()
 }
 
+/// Build an SSE chunk with reasoning_content (OpenAI-compatible thinking field).
+#[allow(dead_code)]
+fn build_reasoning_chunk(
+    id: &str,
+    model: &str,
+    created: i64,
+    reasoning: &str,
+    finish_reason: Option<&str>,
+) -> String {
+    serde_json::json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "reasoning_content": reasoning
+            },
+            "finish_reason": finish_reason
+        }]
+    })
+    .to_string()
+}
+
 fn build_tool_call_stream_chunks(
     id: &str,
     model: &str,
@@ -253,11 +302,12 @@ fn build_tool_call_stream_chunks(
         None,
     ));
 
-    let args_bytes = args_json.as_bytes();
+    // Split at character boundaries to avoid splitting multi-byte UTF-8 sequences
+    let args_chars: Vec<char> = args_json.chars().collect();
     let chunk_size = 8;
-    for chunk_start in (0..args_bytes.len()).step_by(chunk_size) {
-        let chunk_end = std::cmp::min(chunk_start + chunk_size, args_bytes.len());
-        let arg_piece = String::from_utf8_lossy(&args_bytes[chunk_start..chunk_end]);
+    for chunk_start in (0..args_chars.len()).step_by(chunk_size) {
+        let chunk_end = std::cmp::min(chunk_start + chunk_size, args_chars.len());
+        let arg_piece: String = args_chars[chunk_start..chunk_end].iter().collect();
         chunks.push(build_stream_chunk(
             id,
             model,
@@ -282,6 +332,15 @@ fn build_tool_call_stream_chunks(
     chunks
 }
 
+fn qwen_sse_json_from_line(line: &str) -> Option<serde_json::Value> {
+    let data = line.trim().strip_prefix("data: ")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    serde_json::from_str(data).ok()
+}
+
+#[allow(dead_code)]
 fn append_sse_delta(full_text: &mut String, ch: &serde_json::Value) {
     if let Some(delta) = extract_qwen_sse_delta(ch) {
         full_text.push_str(&delta);
@@ -333,14 +392,17 @@ fn client_session_key(v: &serde_json::Value) -> String {
         .or_else(|| v.get("input"))
         .and_then(|m| m.as_array());
     if let Some(msgs) = messages {
+        // Fallback for clients that do not send `user` or metadata session IDs:
+        // use the first user message as the conversation seed. Hashing every
+        // user message makes the key change on every turn, which breaks Qwen
+        // chat reuse and parent_id chaining for multi-turn clients.
+        let mut hasher = DefaultHasher::new();
         for m in msgs {
             if m.get("role").and_then(|r| r.as_str()) == Some("user") {
-                let content = m
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("");
+                let content = qwen::message_content_to_string(
+                    m.get("content").unwrap_or(&serde_json::Value::Null),
+                );
                 if !content.is_empty() {
-                    let mut hasher = DefaultHasher::new();
                     content.hash(&mut hasher);
                     return format!("conv:{:x}{}", hasher.finish(), tools_suffix);
                 }
@@ -350,11 +412,101 @@ fn client_session_key(v: &serde_json::Value) -> String {
     format!("ephemeral:{}", uuid::Uuid::new_v4())
 }
 
+/// Make a corrective Qwen API call when the model tried a non-existent tool.
+/// Sends a follow-up message in the same chat asking the model to use the right tool.
+async fn make_corrective_qwen_call(
+    http: &reqwest::Client,
+    token: &str,
+    chat_id: &str,
+    parent_id: Option<&str>,
+    correction_msg: &str,
+) -> Option<String> {
+    let payload = qwen_payload(chat_id, parent_id, correction_msg);
+
+    let resp = http
+        .post(format!(
+            "{}/chat/completions?chat_id={}",
+            QWEN_API_BASE, chat_id
+        ))
+        .header("accept", "text/event-stream")
+        .header("content-type", "application/json")
+        .header("referer", "https://chat.qwen.ai/")
+        .header("source", "web")
+        .header("version", "0.8.0")
+        .header("cookie", format!("token={}", token))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Corrective Qwen call failed");
+            e
+        })
+        .ok()?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        error!(status = %status, body = %body[..body.len().min(300)], "Corrective Qwen call returned error");
+        return None;
+    }
+
+    let mut buf = String::new();
+    let mut full_text = String::new();
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk_result) = stream.next().await {
+        let chunk = match chunk_result {
+            Ok(c) => c,
+            Err(e) => {
+                error!(error = %e, "Corrective stream error");
+                return None;
+            }
+        };
+
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim().to_string();
+            buf.drain(..=nl);
+            if !line.starts_with("data: ") {
+                continue;
+            }
+            let d = line[6..].trim().to_string();
+            if d.is_empty() || d == "[DONE]" {
+                continue;
+            }
+            if let Ok(ch) = serde_json::from_str::<serde_json::Value>(&d) {
+                let (phase, delta_text) = extract_qwen_sse_delta_full(&ch);
+                match phase {
+                    Some("thinking") | Some("thinking_summary") | Some("search") => {}
+                    _ => {
+                        if let Some(text) = delta_text {
+                            full_text.push_str(&text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if full_text.is_empty() {
+        None
+    } else {
+        Some(full_text)
+    }
+}
+
 async fn handler(
     State(st): State<Arc<AppState>>,
     body: axum::body::Bytes,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
-    let json_bytes = if body.len() >= 4 && body[0] == 0x28 && body[1] == 0xB5 {
+    // Check full 4-byte zstd magic number: 0x28 0xB5 0x2F 0xFD
+    let json_bytes = if body.len() >= 4
+        && body[0] == 0x28
+        && body[1] == 0xB5
+        && body[2] == 0x2F
+        && body[3] == 0xFD
+    {
         zstd::decode_all(&body[..])
             .map_err(|e| bad_request(format!("zstd decompression failed: {}", e)))?
     } else {
@@ -381,30 +533,41 @@ async fn handler(
     let msg = build_message(&v);
     let tools = parse_tools(&v);
 
-    debug!(messages = messages.len(), stream = is_stream, "Processing request");
+    debug!(
+        messages = messages.len(),
+        stream = is_stream,
+        "Processing request"
+    );
 
     let client_key = client_session_key(&v);
-    let session = st.sessions.acquire(&client_key, &st.token).await.map_err(|e| {
-        error!(error = %e, client_key = %client_key, "Failed to acquire session");
-        let status = if e.to_string().contains("expired") {
-            StatusCode::UNAUTHORIZED
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-        openai_error(status, e.to_string(), "server_error", None, None)
-    })?;
+    let session = st
+        .sessions
+        .acquire(&client_key, &st.token)
+        .await
+        .map_err(|e| {
+            error!(error = %e, client_key = %client_key, "Failed to acquire session");
+            let status = if e.to_string().contains("expired") {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            openai_error(status, e.to_string(), "server_error", None, None)
+        })?;
 
     let session_id = session.chat_id.clone();
     let parent_id = session.parent_id.clone();
     let parent_store = session.parent_store.clone();
+    let parent_store_for_stream = parent_store.clone();
 
+    // build_message() already appends format_tools_prompt_footer() with the
+    // structured tool definitions and context-aware instructions, so we only
+    // prepend an extra explicit instruction when tools are present.
     let prompt = if tools.is_empty() {
         msg
     } else {
         format!(
-            "{}\n\nAvailable functions:\n{}\n\nWhen you need to use a function, respond with: {{\"tool\":\"<name>\",\"args\":{{...}}}}.",
-            msg,
-            serde_json::to_string_pretty(&tools).unwrap_or_default()
+            "{}\n\nWhen you need to use a function, respond with: {{\"tool\":\"<name>\",\"args\":{{...}}}}.",
+            msg
         )
     };
 
@@ -468,26 +631,33 @@ async fn handler(
     let model = request_model(&v);
 
     if is_stream {
+        // TRUE STREAMING: Forward chunks as they arrive from Qwen
         let stream = resp.bytes_stream();
+        let tools_present = !tools.is_empty();
+        let mut buf = String::with_capacity(4096);
+        let mut full_text = String::with_capacity(4096);
+        let mut last_parent_id = parent_id.clone();
+
+        // Track what we've streamed to avoid duplicates
+        let mut streamed_len = 0usize;
         let completion_id_clone = completion_id.clone();
         let model_clone = model.clone();
-        let tools_present = !tools.is_empty();
+        let created_clone = created;
 
         let sse_stream = async_stream::stream! {
-            let _session_guard = session;
-            let mut buf = String::new();
-            let mut full_text = String::new();
-            let mut stream = std::pin::pin!(stream);
+            let mut byte_stream = std::pin::pin!(stream);
 
-            while let Some(chunk_result) = stream.next().await {
+            while let Some(chunk_result) = byte_stream.next().await {
                 let chunk = match chunk_result {
                     Ok(c) => c,
                     Err(e) => {
-                        yield Ok::<_, std::convert::Infallible>(Event::default().data(build_stream_chunk(
-                            &completion_id_clone, &model_clone, created,
-                            serde_json::json!({"content": format!("[Stream error: {}]", e)}),
-                            Some("stop")
-                        )));
+                        error!(error = %e, "Stream error during streaming");
+                        // Yield error chunk and stop
+                        yield Ok::<_, std::convert::Infallible>(Event::default().data(
+                            build_stream_chunk(&completion_id_clone, &model_clone, created_clone,
+                                serde_json::json!({"content": format!("Stream error: {}", e)}),
+                                Some("stop"))
+                        ));
                         yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
                         return;
                     }
@@ -495,81 +665,126 @@ async fn handler(
 
                 buf.push_str(&String::from_utf8_lossy(&chunk));
 
+                // Process complete SSE lines as they arrive
                 while let Some(nl) = buf.find('\n') {
                     let line = buf[..nl].trim().to_string();
-                    buf = buf[nl + 1..].to_string();
-                    if !line.starts_with("data: ") { continue; }
-                    let d = line[6..].trim().to_string();
-                    if d.is_empty() || d == "[DONE]" { continue; }
-                    if let Ok(ch) = serde_json::from_str::<serde_json::Value>(&d) {
+                    buf.drain(..=nl);
+                    if let Some(ch) = qwen_sse_json_from_line(&line) {
                         if let Some(pid) = extract_response_parent_id(&ch) {
-                            *parent_store.lock().await = Some(pid);
+                            last_parent_id = Some(pid);
                         }
-                        append_sse_delta(&mut full_text, &ch);
+                        let (phase, delta_text) = extract_qwen_sse_delta_full(&ch);
+                        match phase {
+                            Some("thinking") | Some("thinking_summary") => {
+                                if let Some(text) = delta_text {
+                                    yield Ok::<_, std::convert::Infallible>(Event::default().data(
+                                        build_reasoning_chunk(&completion_id_clone, &model_clone, created_clone,
+                                            &text, None)
+                                    ));
+                                }
+                            }
+                            Some("search") => {}
+                            _ => {
+                                if let Some(text) = delta_text {
+                                    full_text.push_str(&text);
+
+                                    // Stream new content immediately
+                                    let visible = stream_client_visible_new(
+                                        &full_text,
+                                        streamed_len,
+                                        tools_present
+                                    );
+                                    if !visible.is_empty() {
+                                        yield Ok::<_, std::convert::Infallible>(Event::default().data(
+                                            build_stream_chunk(&completion_id_clone, &model_clone, created_clone,
+                                                serde_json::json!({"content": visible}), None)
+                                        ));
+                                        streamed_len = full_text.len();
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            if full_text.is_empty() {
-                if let Some(err) = parse_qwen_upstream_error(&buf) {
-                    yield Ok::<_, std::convert::Infallible>(Event::default().data(build_stream_chunk(
-                        &completion_id_clone, &model_clone, created,
-                        serde_json::json!({"content": err}),
-                        Some("stop")
-                    )));
-                    yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
-                    return;
+            if let Some(ch) = qwen_sse_json_from_line(&buf) {
+                if let Some(pid) = extract_response_parent_id(&ch) {
+                    last_parent_id = Some(pid);
+                }
+                let (phase, delta_text) = extract_qwen_sse_delta_full(&ch);
+                match phase {
+                    Some("thinking") | Some("thinking_summary") => {
+                        if let Some(text) = delta_text {
+                            yield Ok::<_, std::convert::Infallible>(Event::default().data(
+                                build_reasoning_chunk(&completion_id_clone, &model_clone, created_clone, &text, None)
+                            ));
+                        }
+                    }
+                    Some("search") => {}
+                    _ => {
+                        if let Some(text) = delta_text {
+                            full_text.push_str(&text);
+                            let visible = stream_client_visible_new(&full_text, streamed_len, tools_present);
+                            if !visible.is_empty() {
+                                yield Ok::<_, std::convert::Infallible>(Event::default().data(
+                                    build_stream_chunk(&completion_id_clone, &model_clone, created_clone,
+                                        serde_json::json!({"content": visible}), None)
+                                ));
+                            }
+                        }
+                    }
                 }
             }
 
-            let tc = detect_tool(&full_text, &tools);
+            // Stream ended - persist parent ID to session store
+            if let Some(ref pid) = last_parent_id {
+                *parent_store_for_stream.lock().await = Some(pid.clone());
+            }
+
+            let (tc, rejections) = detect_tool(&full_text, &tools);
+
+            if !rejections.is_empty() {
+                let available: Vec<String> = tools.iter()
+                    .filter_map(|t| t["name"].as_str().map(|s| s.to_string()))
+                    .collect();
+                let msg = format_rejections(&rejections, &available);
+                yield Ok::<_, std::convert::Infallible>(Event::default().data(
+                    build_stream_chunk(&completion_id_clone, &model_clone, created_clone,
+                        serde_json::json!({"content": format!("⚠ {msg}")}), None)
+                ));
+            }
+
             if let Some(tc) = tc {
                 info!(tool = %tc.name, "Detected tool call (streaming)");
                 let tool_call_id = format!("call_{}", uuid::Uuid::new_v4());
                 let args = serde_json::to_string(&tc.args).unwrap_or_else(|_| "{}".to_string());
                 for chunk in build_tool_call_stream_chunks(
-                    &completion_id_clone, &model_clone, created, &tool_call_id, &tc.name, &args,
+                    &completion_id_clone, &model_clone, created_clone, &tool_call_id, &tc.name, &args,
                 ) {
                     yield Ok::<_, std::convert::Infallible>(Event::default().data(chunk));
                 }
             } else {
-                yield Ok::<_, std::convert::Infallible>(Event::default().data(build_stream_chunk(
-                    &completion_id_clone, &model_clone, created,
-                    serde_json::json!({"role": "assistant", "content": ""}),
-                    None
-                )));
-                let visible = client_visible_content(&full_text, None, tools_present);
-                let content_bytes = visible.as_bytes();
-                let chunk_size = 16;
-                for chunk_start in (0..content_bytes.len()).step_by(chunk_size) {
-                    let chunk_end = std::cmp::min(chunk_start + chunk_size, content_bytes.len());
-                    let piece = String::from_utf8_lossy(&content_bytes[chunk_start..chunk_end]);
-                    yield Ok::<_, std::convert::Infallible>(Event::default().data(build_stream_chunk(
-                        &completion_id_clone, &model_clone, created,
-                        serde_json::json!({"content": piece.to_string()}),
-                        None
-                    )));
-                }
-                yield Ok::<_, std::convert::Infallible>(Event::default().data(build_stream_chunk(
-                    &completion_id_clone, &model_clone, created,
-                    serde_json::json!({}),
-                    Some("stop")
-                )));
+                yield Ok::<_, std::convert::Infallible>(Event::default().data(
+                    build_stream_chunk(&completion_id_clone, &model_clone, created_clone,
+                        serde_json::json!({}), Some("stop"))
+                ));
             }
-
             yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
         };
 
-        Ok(Sse::new(sse_stream)
+        return Ok(Sse::new(sse_stream)
             .keep_alive(
                 KeepAlive::new()
                     .interval(Duration::from_secs(15))
                     .text("keep-alive-text"),
             )
-            .into_response())
+            .into_response());
     } else {
         let mut buf = String::new();
         let mut full_text = String::new();
+        let mut full_raw = String::new();
+        let mut reasoning_text = String::new();
         let mut stream = resp.bytes_stream();
 
         while let Some(chunk_result) = stream.next().await {
@@ -584,23 +799,49 @@ async fn handler(
                 )
             })?;
 
-            buf.push_str(&String::from_utf8_lossy(&chunk));
+            let chunk_str = String::from_utf8_lossy(&chunk);
+            full_raw.push_str(&chunk_str);
+            buf.push_str(&chunk_str);
 
             while let Some(nl) = buf.find('\n') {
                 let line = buf[..nl].trim().to_string();
-                buf = buf[nl + 1..].to_string();
-                if !line.starts_with("data: ") {
-                    continue;
-                }
-                let d = line[6..].trim().to_string();
-                if d.is_empty() || d == "[DONE]" {
-                    continue;
-                }
-                if let Ok(ch) = serde_json::from_str::<serde_json::Value>(&d) {
+                buf.drain(..=nl);
+                if let Some(ch) = qwen_sse_json_from_line(&line) {
                     if let Some(pid) = extract_response_parent_id(&ch) {
                         session.set_parent_id(pid).await;
                     }
-                    append_sse_delta(&mut full_text, &ch);
+                    let (phase, delta_text) = extract_qwen_sse_delta_full(&ch);
+                    match phase {
+                        Some("thinking") | Some("thinking_summary") => {
+                            if let Some(text) = delta_text {
+                                reasoning_text.push_str(&text);
+                            }
+                        }
+                        _ => {
+                            if let Some(text) = delta_text {
+                                full_text.push_str(&text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ch) = qwen_sse_json_from_line(&buf) {
+            if let Some(pid) = extract_response_parent_id(&ch) {
+                session.set_parent_id(pid).await;
+            }
+            let (phase, delta_text) = extract_qwen_sse_delta_full(&ch);
+            match phase {
+                Some("thinking") | Some("thinking_summary") => {
+                    if let Some(text) = delta_text {
+                        reasoning_text.push_str(&text);
+                    }
+                }
+                _ => {
+                    if let Some(text) = delta_text {
+                        full_text.push_str(&text);
+                    }
                 }
             }
         }
@@ -609,7 +850,8 @@ async fn handler(
         let total_tokens = prompt_tokens + completion_tokens;
 
         if full_text.is_empty() {
-            if let Some(err) = parse_qwen_upstream_error(&buf) {
+            // Check full raw response (not just the trailing buf) for upstream errors.
+            if let Some(err) = parse_qwen_upstream_error(&full_raw) {
                 return Err(openai_error(
                     StatusCode::TOO_MANY_REQUESTS,
                     err,
@@ -620,7 +862,62 @@ async fn handler(
             }
         }
 
-        let tc = detect_tool(&full_text, &tools);
+        // *** TOOL ERROR DETECTION AND CORRECTION (non-stream) ***
+        // Guarded by `looks_like_tool_call_attempt` — see streaming branch above.
+        if !tools.is_empty()
+            && contains_tool_not_found_error(&full_text)
+            && has_tool_call_json_evidence(&full_text)
+        {
+            if let Some(missing_name) = extract_missing_tool_name(&full_text) {
+                warn!(
+                    missing_tool = %missing_name,
+                    "Model tried non-existent tool — sending corrective follow-up (non-stream)"
+                );
+
+                let available: Vec<String> = tools
+                    .iter()
+                    .filter_map(|t| t["name"].as_str().map(|s| s.to_string()))
+                    .collect();
+
+                let correction_msg = format!(
+                    "Tool '{}' does not exist. Available tools: {}. \
+                     Please call the correct tool now using the exact name from the list.",
+                    missing_name,
+                    available.join(", ")
+                );
+
+                if let Some(corrected) = make_corrective_qwen_call(
+                    &st.http,
+                    &st.token,
+                    &session_id,
+                    parent_id.as_deref(),
+                    &correction_msg,
+                )
+                .await
+                {
+                    info!(
+                        corrected_len = corrected.len(),
+                        "Got corrected response (non-stream)"
+                    );
+                    full_text = corrected;
+                } else {
+                    warn!("Corrective call failed — returning original response (non-stream)");
+                }
+            }
+        }
+
+        let (tc, rejections) = detect_tool(&full_text, &tools);
+
+        // Forward any tool rejections as warnings in the response.
+        let rejection_warning: Option<String> = if rejections.is_empty() {
+            None
+        } else {
+            let available: Vec<String> = tools
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(|s| s.to_string()))
+                .collect();
+            Some(format_rejections(&rejections, &available))
+        };
 
         if let Some(tc) = tc {
             info!(tool = %tc.name, "Detected tool call");
@@ -628,7 +925,7 @@ async fn handler(
             let args = serde_json::to_string(&tc.args).unwrap_or_else(|_| "{}".to_string());
 
             if is_responses_api {
-                Ok(Json(serde_json::json!({
+                let mut resp = serde_json::json!({
                     "id": completion_id,
                     "object": "response",
                     "created_at": created,
@@ -645,10 +942,13 @@ async fn handler(
                         "output_tokens": completion_tokens,
                         "total_tokens": total_tokens
                     }
-                }))
-                .into_response())
+                });
+                if let Some(ref w) = rejection_warning {
+                    resp["_tool_rejection_warning"] = serde_json::json!(w);
+                }
+                Ok(Json(resp).into_response())
             } else {
-                Ok(Json(serde_json::json!({
+                let mut resp = serde_json::json!({
                     "id": completion_id,
                     "object": "chat.completion",
                     "created": created,
@@ -674,15 +974,22 @@ async fn handler(
                         "completion_tokens": completion_tokens,
                         "total_tokens": total_tokens
                     }
-                }))
-                .into_response())
+                });
+                if let Some(ref w) = rejection_warning {
+                    resp["_tool_rejection_warning"] = serde_json::json!(w);
+                }
+                if !reasoning_text.is_empty() {
+                    resp["choices"][0]["message"]["reasoning_content"] =
+                        serde_json::json!(&reasoning_text);
+                }
+                Ok(Json(resp).into_response())
             }
         } else {
             let visible = client_visible_content(&full_text, None, !tools.is_empty());
             info!(len = visible.len(), "Returning text response");
 
             if is_responses_api {
-                Ok(Json(serde_json::json!({
+                let mut resp = serde_json::json!({
                     "id": completion_id,
                     "object": "response",
                     "created_at": created,
@@ -697,10 +1004,19 @@ async fn handler(
                         "output_tokens": completion_tokens,
                         "total_tokens": total_tokens
                     }
-                }))
-                .into_response())
+                });
+                if let Some(ref w) = rejection_warning {
+                    resp["_tool_rejection_warning"] = serde_json::json!(w);
+                }
+                if !reasoning_text.is_empty() {
+                    resp["output"][0]["content"].as_array_mut().unwrap().insert(
+                        0,
+                        serde_json::json!({"type": "reasoning_text", "text": &reasoning_text}),
+                    );
+                }
+                Ok(Json(resp).into_response())
             } else {
-                Ok(Json(serde_json::json!({
+                let mut resp = serde_json::json!({
                     "id": completion_id,
                     "object": "chat.completion",
                     "created": created,
@@ -718,8 +1034,15 @@ async fn handler(
                         "completion_tokens": completion_tokens,
                         "total_tokens": total_tokens
                     }
-                }))
-                .into_response())
+                });
+                if let Some(ref w) = rejection_warning {
+                    resp["_tool_rejection_warning"] = serde_json::json!(w);
+                }
+                if !reasoning_text.is_empty() {
+                    resp["choices"][0]["message"]["reasoning_content"] =
+                        serde_json::json!(&reasoning_text);
+                }
+                Ok(Json(resp).into_response())
             }
         }
     }
@@ -796,4 +1119,74 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     info!("Shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_session_key_reuses_first_user_message_across_turns() {
+        let first_turn = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "What is 42 * 37?"}
+            ]
+        });
+        let second_turn = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "What is 42 * 37?"},
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "calculator", "arguments": "{\"expression\":\"42 * 37\"}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "1554"},
+                {"role": "user", "content": "Now give the final answer."}
+            ]
+        });
+
+        assert_eq!(
+            client_session_key(&first_turn),
+            client_session_key(&second_turn)
+        );
+    }
+
+    #[test]
+    fn client_session_key_still_isolates_tool_sets() {
+        let base = serde_json::json!({
+            "messages": [{"role": "user", "content": "Use a tool."}],
+            "tools": [{"type":"function","function":{"name":"calculator","parameters":{}}}]
+        });
+        let changed_tools = serde_json::json!({
+            "messages": [{"role": "user", "content": "Use a tool."}],
+            "tools": [{"type":"function","function":{"name":"weather","parameters":{}}}]
+        });
+
+        assert_ne!(
+            client_session_key(&base),
+            client_session_key(&changed_tools)
+        );
+    }
+
+    #[test]
+    fn qwen_sse_json_from_line_parses_data_without_newline() {
+        let parsed = qwen_sse_json_from_line(
+            r#"data: {"choices":[{"delta":{"phase":"answer","content":"ok"}}]}"#,
+        )
+        .expect("valid SSE JSON");
+
+        assert_eq!(parsed["choices"][0]["delta"]["content"], "ok");
+    }
+
+    #[test]
+    fn build_reasoning_chunk_uses_reasoning_content_delta() {
+        let chunk = build_reasoning_chunk("id", "model", 123, "thinking", None);
+        let parsed: serde_json::Value = serde_json::from_str(&chunk).expect("valid chunk JSON");
+
+        assert_eq!(
+            parsed["choices"][0]["delta"]["reasoning_content"],
+            "thinking"
+        );
+        assert!(parsed["choices"][0]["delta"].get("content").is_none());
+    }
 }
